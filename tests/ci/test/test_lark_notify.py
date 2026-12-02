@@ -1,5 +1,7 @@
 import base64
+import http.client
 import importlib.util
+import io
 import json
 import sys
 import urllib.error
@@ -218,6 +220,57 @@ def test_green_card_makes_no_analysis_call_and_posts_once(monkeypatch):
     HANDLER.cmd_ci_status(args(), FakeGitHub(run(conclusion="success"), [job(conclusion="success")]))
     assert calls == [] and len(posted) == 1
     assert posted[0]["card"]["header"]["title"]["content"].endswith("PASSED (1 job)")
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_truncated_jobs_response_retries_then_reports_the_run(monkeypatch, capsys, recover):
+    gh = HANDLER.GitHub("token", "radixark/miles", retries=2)
+    current_run = run(run_attempt=2, conclusion="success" if recover else "failure")
+    monkeypatch.setattr(gh, "run", lambda run_id: current_run)
+    monkeypatch.setattr(gh, "run_attempt_jobs", lambda *unused: [job()])
+    monkeypatch.setattr(HANDLER.time, "sleep", lambda seconds: None)
+    requests = []
+
+    class TruncatedResponse(io.BytesIO):
+        def read(self):
+            raise http.client.IncompleteRead(b"", 219073)
+
+    def open_jobs(request, timeout):
+        requests.append(request.full_url)
+        if recover and len(requests) == 2:
+            return io.BytesIO(json.dumps({"jobs": [job(conclusion="success")]}).encode())
+        return TruncatedResponse()
+
+    monkeypatch.setattr(HANDLER.urllib.request, "urlopen", open_jobs)
+    if recover:
+        HANDLER.cmd_ci_status(args(dry_run=True), gh)
+    else:
+        with pytest.raises(RuntimeError, match="GET .*jobs"):
+            HANDLER.cmd_ci_status(args(dry_run=True), gh)
+
+    assert len(requests) == 2 and requests[0] == requests[1]
+    card = json.loads(capsys.readouterr().out)
+    header = card["card"]["header"]
+    if recover:
+        assert header["title"]["content"].endswith("PASSED (1 job, 1 flaky)")
+    else:
+        assert header["template"] == "red" and "FAIL" in header["title"]["content"]
+        assert "Job details unavailable" in markdown(card)
+        assert card["card"]["body"]["elements"][-1]["behaviors"][0]["default_url"] == current_run["html_url"]
+
+
+def test_missing_previous_attempt_keeps_current_failures(monkeypatch, capsys):
+    gh = FakeGitHub(run(run_attempt=2), [job()])
+
+    def unavailable(run_id, attempt):
+        raise RuntimeError("GitHub returned 502")
+
+    monkeypatch.setattr(gh, "run_attempt_jobs", unavailable)
+    monkeypatch.setattr(HANDLER, "analyze_failures", lambda **kwargs: no_analysis())
+    HANDLER.cmd_ci_status(args(dry_run=True), gh)
+    card = json.loads(capsys.readouterr().out)
+    assert "[unit](https://example/jobs/10)" in markdown(card)
+    assert "Previous attempt unavailable" in markdown(card)
 
 
 def test_failed_rerun_analyzes_only_still_and_new_displayed_jobs(monkeypatch):
@@ -547,7 +600,7 @@ def test_failed_docker_build_posts_one_card_naming_the_failed_job_and_step(monke
     content = markdown(posted[0])
     assert "- [build-and-push](https://example/jobs/40) at `Build and push`" in content
     assert "check-upstream" not in content
-    assert "Scheduled rebuild" in json.dumps(posted[0])
+    assert "Scheduled run" in json.dumps(posted[0])
 
 
 def test_push_triggered_build_failure_names_its_branch():
@@ -615,7 +668,7 @@ def test_wheels_failure_cli_renders_one_card_without_rerunning(monkeypatch, caps
     content = markdown(card)
     assert f"- [{failed_name}](https://example/jobs/10) at `{failed_step}`" in content
     assert all(name not in content for name in ["unchanged", "finished", "notifier", "Set up job"])
-    trigger = "Scheduled rebuild" if event == "schedule" else "workflow_dispatch to main"
+    trigger = "Scheduled run" if event == "schedule" else "workflow_dispatch to main"
     assert trigger in json.dumps(card)
     assert card["card"]["body"]["elements"][-1]["behaviors"][0]["default_url"] == run()["html_url"]
     assert not gh.rerun_calls()
@@ -629,3 +682,34 @@ def test_wheels_without_failed_jobs_do_not_post(monkeypatch, conclusion):
         args(), FakeGitHub(run(name="Build Wheels", run_attempt=2), [job(conclusion=conclusion)])
     )
     assert not posted
+
+
+def test_tpu_nightly_card_names_failed_and_timed_out_rows_but_not_the_finish_job(monkeypatch, capsys):
+    failed = job(name="smoke (qwen3_5 Qwen3.6-35B-A3B)")
+    failed["steps"] = [{"name": "Run on TPU", "conclusion": "failure"}]
+    timed_out = job(40, "smoke (qwen3_30b_a3b)", "cancelled")
+    timed_out["steps"] = [{"name": "Run on TPU", "conclusion": "cancelled"}]
+    gh = FakeGitHub(
+        run(name="PR Test (TPU)", status="in_progress", conclusion=None),
+        [failed, timed_out, job(20, "smoke (qwen3_4b)", "success"), job(30, "pr-test-tpu-finish")],
+    )
+    monkeypatch.setattr(HANDLER, "GitHub", lambda *unused: gh)
+    monkeypatch.setattr(
+        sys, "argv", ["lark_notify.py", "--token", "t", "--dry-run", "tpu-nightly-failure", "--run-id", "123"]
+    )
+
+    assert HANDLER.main() == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card["card"]["header"]["title"]["content"] == "PR Test (TPU): FAILED"
+    content = markdown(card)
+    assert "- [smoke (qwen3_5 Qwen3.6-35B-A3B)](https://example/jobs/10) at `Run on TPU`" in content
+    assert "- [smoke (qwen3_30b_a3b)](https://example/jobs/40) (cancelled)" in content
+    assert "qwen3_4b" not in content and "pr-test-tpu-finish" not in content
+
+
+def test_tpu_workflow_reports_only_a_failed_nightly():
+    workflow = (SCRIPT_DIR.parents[0] / "pr-test-tpu.yml").read_text()
+    job = workflow.split("\n  notify-nightly-failure:\n", 1)[1]
+    assert "needs: pr-test-tpu-finish" in job
+    assert "if: failure() && github.repository == 'radixark/miles' && github.event_name == 'schedule'" in job
+    assert "secrets.LARK_WEBHOOK" in job and "lark_notify.py tpu-nightly-failure" in job
